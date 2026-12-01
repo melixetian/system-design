@@ -31,3 +31,244 @@
 1. Сколько экземпляров нужно по нагрузке и сколько с резервом на отказ? Сколько экземпляров может работать при выкладке?
 2. Какой одинаковый лимит соединений поставишь на экземпляр с учётом выкладки? Что нужно проверить в тесте после изменения лимита?
 3. Балансировщик перенаправил повтор запроса на другой экземпляр после отказа первого. Какие данные должен иметь второй экземпляр, чтобы найти результат уже выполненной операции?
+
+## Разбор
+
+<details>
+<summary>1. HTTP API</summary>
+
+| Операция | Вход | Результат |
+| --- | --- | --- |
+| `GET /classes` | Период в параметрах `from` и `to` | `200` со списком занятий, временем, местом и числом свободных мест. Пустой период даёт пустой список. |
+| `GET /classes/{class_id}` | ID занятия | `200` с деталями или `404`. Для текущего пользователя можно также вернуть ID его активной записи. |
+| `POST /classes/{class_id}/signup` | ID занятия в пути, `Idempotency-Key` в заголовке | `201` с `registration_id` после фиксации записи. `404` для неизвестного занятия. `409` с кодом `class_full` или `already_enrolled` при конфликте. |
+| `POST /classes/{class_id}/cancel` | ID занятия в пути и `registration_id` в теле | `204` после отмены. `404` для неизвестного занятия. `409 no_active_enrollment`, если указанной активной записи у текущего пользователя нет. |
+
+Приложение берёт `user_id` из проверенных данных аутентификации. При отмене оно включает в условие обновления и ID записи, и ID её владельца. Попытка отменить чужую запись даёт тот же ответ, что и отсутствие собственной активной записи с таким ID.
+
+</details>
+
+<details>
+<summary>2. Идемпотентность и конфликты</summary>
+
+| Запрос | Результат |
+| --- | --- |
+| Два пользователя претендуют на последнее место | Один получает `201` с ID регистрации, другой — `409 class_full`. |
+| Победитель повторяет запрос с прежним ключом и прежними параметрами | Получает сохранённый `201` с тем же ID. |
+| Победитель обращается с новым ключом, пока его регистрация активна | Получает `409 already_enrolled`. Для новой попытки проверку активной регистрации выполняем раньше проверки вместимости. |
+| Победитель меняет `class_id`, сохраняя прежний ключ | Получает `409 idempotency_key_reused`. Для другого занятия нужен новый ключ. |
+
+В общей БД задаём уникальность по `(user_id, operation, idempotency_key)`. В записи идемпотентности храним отпечаток параметров, включая `class_id` из пути, и данные для повторного ответа — HTTP-статус и тело с `registration_id`. Проверяем или резервируем ключ до проверок вместимости. Создание регистрации и сохранение результата фиксируем одним `COMMIT`. Повтор получает результат исходной операции, даже если регистрация с тех пор была отменена. Текущее состояние можно прочитать отдельным запросом.
+
+Пример резервирования ключа при двух параллельных повторах есть в [уроке 3.2](02-idempotency-and-conflicts.md).
+
+</details>
+
+<details>
+<summary>3. Модель данных и транзакции</summary>
+
+| Таблица | Поля |
+| --- | --- |
+| `yoga_classes` | `id` (PK), `starts_at`, `ends_at`, `location`, `capacity` |
+| `registrations` | `id` (PK), `class_id` (FK), `user_id`, `status`, `created_at`, `canceled_at` |
+| `api_idempotency` | `user_id`, `operation`, `idempotency_key`, отпечаток параметров, статус и тело ответа. Первые три поля образуют ключ. |
+
+Свободные места для расписания — `capacity` минус число подтверждённых записей. `available` можно вычислить по этому числу. В SQL ниже `1` означает `confirmed`, `0` означает `canceled`.
+
+```sql
+CREATE UNIQUE INDEX registrations_one_confirmed
+    ON registrations (class_id, user_id)
+    WHERE status = 1;
+```
+
+Индекс разрешает несколько отменённых записей, сохраняя максимум одну подтверждённую. Для контроля вместимости транзакции записи и отмены блокируют одну и ту же строку занятия. В `READ COMMITTED` запрос подсчёта выполняется отдельной SQL-командой после получения блокировки, поэтому видит изменения предыдущей завершившейся транзакции.
+
+**Запись на занятие**
+
+```sql
+BEGIN ISOLATION LEVEL READ COMMITTED;
+
+SELECT capacity
+FROM yoga_classes
+WHERE id = :class_id
+FOR UPDATE;
+
+-- Пустой результат: ROLLBACK и 404.
+
+SELECT
+    COUNT(*) AS occupied,
+    COUNT(*) FILTER (WHERE user_id = :user_id) > 0 AS already_enrolled
+FROM registrations
+WHERE class_id = :class_id AND status = 1;
+
+-- already_enrolled: ROLLBACK и 409 already_enrolled.
+-- occupied >= capacity: ROLLBACK и 409 class_full.
+
+INSERT INTO registrations (id, class_id, user_id, status, created_at)
+VALUES (:registration_id, :class_id, :user_id, 1, statement_timestamp());
+
+COMMIT;
+```
+
+**Отмена записи**
+
+```sql
+BEGIN ISOLATION LEVEL READ COMMITTED;
+
+SELECT id
+FROM yoga_classes
+WHERE id = :class_id
+FOR UPDATE;
+
+-- Пустой результат: ROLLBACK и 404.
+
+UPDATE registrations
+SET status = 0, canceled_at = statement_timestamp()
+WHERE id = :registration_id
+  AND class_id = :class_id
+  AND user_id = :user_id
+  AND status = 1
+RETURNING id;
+
+-- Пустой результат: ROLLBACK и 409 no_active_enrollment.
+
+COMMIT;
+```
+
+Параметры `:class_id` и другие значения передаёт приложение. Чтобы запоздавший повтор отмены адресовал именно прежнюю регистрацию, используем её неизменяемый `registration_id`. После отмены новая запись получает новый ID. Если подсчёт станет дорогим и появится счётчик `registered`, его увеличиваем вместе с успешным `INSERT` и уменьшаем только при фактической отмене через `UPDATE … RETURNING`. Обновление счётчика входит в ту же транзакцию.
+
+**Python с psycopg 3**
+
+Соединение настроено на `READ COMMITTED` и приходит без открытой транзакции. Для поддержки `Idempotency-Key` добавляем проверку или резервирование ключа перед `lock_class`, а сохранение ответа после `INSERT` внутри того же блока `conn.transaction()` функции `register`. Обе операции описаны в разборе задания 2.
+
+```python
+from uuid import UUID, uuid4
+
+from psycopg import Connection
+
+
+class RegistrationError(Exception):
+    pass
+
+
+def lock_class(conn: Connection, class_id: UUID) -> int:
+    row = conn.execute(
+        """
+        SELECT capacity
+        FROM yoga_classes
+        WHERE id = %s
+        FOR UPDATE
+        """,
+        (class_id,),
+    ).fetchone()
+
+    if row is None:
+        raise RegistrationError("class_not_found")
+    return row[0]
+
+
+def register(conn: Connection, *, class_id: UUID, user_id: UUID) -> UUID:
+    with conn.transaction():
+        capacity = lock_class(conn, class_id)
+        occupied, already_enrolled = conn.execute(
+            """
+            SELECT COUNT(*), COUNT(*) FILTER (WHERE user_id = %s) > 0
+            FROM registrations
+            WHERE class_id = %s AND status = 1
+            """,
+            (user_id, class_id),
+        ).fetchone()
+
+        if already_enrolled:
+            raise RegistrationError("already_enrolled")
+        if occupied >= capacity:
+            raise RegistrationError("class_full")
+
+        registration_id = uuid4()
+        conn.execute(
+            """
+            INSERT INTO registrations (id, class_id, user_id, status, created_at)
+            VALUES (%s, %s, %s, 1, statement_timestamp())
+            """,
+            (registration_id, class_id, user_id),
+        )
+
+    return registration_id
+
+
+def cancel(
+    conn: Connection,
+    *,
+    registration_id: UUID,
+    class_id: UUID,
+    user_id: UUID,
+) -> None:
+    with conn.transaction():
+        lock_class(conn, class_id)
+        canceled = conn.execute(
+            """
+            UPDATE registrations
+            SET status = 0, canceled_at = statement_timestamp()
+            WHERE id = %s AND class_id = %s AND user_id = %s AND status = 1
+            RETURNING id
+            """,
+            (registration_id, class_id, user_id),
+        ).fetchone()
+
+        if canceled is None:
+            raise RegistrationError("no_active_enrollment")
+```
+
+Исключение откатывает транзакцию. HTTP-обработчик отправляет подтверждение после успешного выхода из блока.
+
+</details>
+
+<details>
+<summary>4. Путь запроса и компоненты</summary>
+
+```mermaid
+sequenceDiagram
+    participant C as Клиент
+    participant A as Сервис записи
+    participant D as PostgreSQL
+
+    alt Просмотр расписания
+        C->>A: GET /classes
+        A->>D: Прочитать занятия и остатки
+        D-->>A: Расписание и свободные места
+        A-->>C: 200 OK
+    else Новая запись
+        C->>A: POST signup с ключом
+        Note over A: Проверить право на запись и определить пользователя
+        A->>D: Начать транзакцию и проверить ключ
+        A->>D: Заблокировать занятие и проверить остаток
+        A->>D: Сохранить запись и результат
+        A->>D: COMMIT
+        D-->>A: Транзакция зафиксирована
+        A-->>C: 201 Created и ID регистрации
+    end
+```
+
+Число свободных мест в расписании может немного отставать. В простой схеме читаем его из PostgreSQL. При необходимости его можно читать из отстающей реплики или кэша. При записи место выделяется по данным основной БД внутри транзакции, даже если расписание недавно показало свободное место.
+
+Для нескольких партнёрских API общий адрес ведёт на балансировщик, который выбирает доступный экземпляр API Gateway. Gateway проверяет учётные данные партнёра, право на маршрут и лимит, затем направляет запрос в соответствующий сервис. Сервис записи отвечает за правила записи и отмены, в том числе за проверку владельца регистрации и выделение места.
+
+</details>
+
+<details>
+<summary>5. Балансировка и масштабирование</summary>
+
+| Условие | Расчёт |
+| --- | --- |
+| Пик без отказов | `ceil(300 / 120) = 3` экземпляра |
+| Запас на отказ одного | `3 + 1 = 4` экземпляра |
+| Максимум при выкладке | `4 + 1 = 5` экземпляров |
+| Единый лимит пула на экземпляр | `floor(48 / 5) = 9` соединений |
+
+Пять экземпляров с лимитом 9 могут открыть до 45 соединений. Лимит 10 допускает 50 соединений. Число 12 подходит для четырёх экземпляров, если пятый точно не запустится. В лимит на экземпляр включаем все пулы его процессов и временные соединения сверх базового размера пула, если драйвер или библиотека их открывает.
+
+В нагрузочном тесте держим 300 RPS с той же смесью операций и внезапно останавливаем один из четырёх экземпляров. Проверяем, сколько времени балансировщик обнаруживает отказ, сколько ошибок и таймаутов получают клиенты, выдерживают ли три оставшихся экземпляра нагрузку, как меняются p95/p99 и время ожидания соединения из пула. После перераспределения каждый из трёх получает в среднем 100 RPS. При тестовой выкладке также проверяем суммарное число соединений с PostgreSQL.
+
+Все экземпляры обращаются к общим данным пользователей, занятий и регистраций и к общей таблице идемпотентности. При потере ответа после `COMMIT` повтор с тем же ключом на другом экземпляре должен вернуть исходный `201` и тот же `registration_id`. В тесте сверяем ответ и проверяем, что регистрация осталась одна.
+
+</details>
